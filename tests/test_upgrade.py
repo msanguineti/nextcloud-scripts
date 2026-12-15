@@ -144,13 +144,13 @@ elif name == 'curl':
             import shutil; shutil.copyfile(root / suffix, dest)
 elif name == 'monit' or (name == 'systemctl' and args[0] in ('start', 'stop')):
     if name == 'monit':
-        assert os.environ.get('SERVICE_MANAGER', 'monit') == 'monit', 'Wrong service backend'
+        assert os.environ.get('SERVICE_MANAGER') == 'monit', 'Wrong service backend'
         if args[0] == '-B':
             event('monit status ' + args[-1])
             print('Monitoring status ' + ('Not monitored' if mode == 'unmonitored' else 'Monitored'))
             die(0)
     else:
-        assert os.environ.get('SERVICE_MANAGER') == 'systemd', 'Wrong service backend'
+        assert os.environ.get('SERVICE_MANAGER', 'systemd') == 'systemd', 'Wrong service backend'
     action, svc = args
     event(name + ' ' + action + ' ' + svc)
     assert svc in load('services'), svc
@@ -1177,13 +1177,15 @@ class MonitUpgradeTests(ServiceScenarios, unittest.TestCase):
         self.assertEqual(json.loads((self.root / 'services').read_text()), {'nginx': 'active', 'php8.4-fpm': 'active'})
         self.assertEqual((self.root / 'cron').read_text(), self.original_cron)
 
-    def test_default_manager_remains_monit(self):
-        self.env.pop('SERVICE_MANAGER')
-        self.assertEqual(self.run_upgrade().returncode, 0, self.output)
-        self.assertIn('monit stop nginx', (self.root / 'events').read_text())
-
 class SystemdUpgradeTests(UpgradeScenarios, ServiceScenarios, unittest.TestCase):
     service_manager = 'systemd'
+
+    def test_default_manager_is_systemd_without_monit(self):
+        self.env.pop('SERVICE_MANAGER')
+        self.assertEqual(self.run_upgrade().returncode, 0, self.output)
+        events = (self.root / 'events').read_text().splitlines()
+        self.assertIn('systemctl stop nginx', events)
+        self.assertIn('systemctl start nginx', events)
 
 @unittest.skipUnless(REAL_PHP and REAL_TOOLS['rsync'], 'PHP with SimpleXML and rsync required')
 class DataBackupTests(unittest.TestCase):

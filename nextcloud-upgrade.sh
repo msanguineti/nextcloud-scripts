@@ -3,7 +3,7 @@
 set -Eeuo pipefail
 umask 077
 # Version of this tool, independent of the Nextcloud version being installed.
-readonly SCRIPT_VERSION='1.1.0'
+readonly SCRIPT_VERSION='2.0.0'
 
 usage() {
     printf 'Nextcloud Upgrade Script %s\n\n' "$SCRIPT_VERSION"
@@ -22,7 +22,7 @@ Options are environment variables (pass them with sudo env):
   WEB_USER                Nextcloud/cron account (www-data)
   WEB_GROUP               Staged application group (primary group of WEB_USER)
   PHP_BIN                 PHP CLI executable, preferably absolute (php)
-  SERVICE_MANAGER         monit or systemd (monit)
+  SERVICE_MANAGER         monit or systemd (systemd)
   WEB_SERVICE             Web-server service (nginx)
   PHP_SERVICE             Separate PHP service, or none (php8.4-fpm)
   BACKUP_DATA             Copy and verify filesystem data: yes/no (no)
@@ -60,7 +60,7 @@ BACKUP_PATH="${BACKUP_PATH:-/var/backups/nextcloud}"
 WEB_USER="${WEB_USER:-www-data}"
 WEB_GROUP="${WEB_GROUP:-}"
 PHP_BIN="${PHP_BIN:-php}"
-SERVICE_MANAGER="${SERVICE_MANAGER:-monit}"
+SERVICE_MANAGER="${SERVICE_MANAGER:-systemd}"
 WEB_SERVICE="${WEB_SERVICE:-nginx}"
 # Use 'none' only when PHP runs inside the web-server process (e.g. mod_php).
 PHP_SERVICE="${PHP_SERVICE:-php8.4-fpm}"
