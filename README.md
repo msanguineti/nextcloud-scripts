@@ -391,21 +391,25 @@ sequential tests.
 records recovery state; `on_exit` handles failures and interruption. Database
 migration marks the boundary for manual recovery.
 
-CI checks PRs and pushes to `main`. To prepare a release, change `SCRIPT_VERSION`
-to an unused version in a PR and update the version examples in this README.
-Merge the PR into `main`. Once checks pass, CI tags the tested commit and
-creates a draft release with the archive, SHA256 checksum and release notes.
-PR checks, manual CI runs and pushes that leave the version unchanged skip
-release preparation.
+CI runs the full test suite on PRs targeting `main` and on manual CI runs.
+After a merge, **Prepare release** compares `SCRIPT_VERSION` before and after
+the push to `main`. It skips packaging if the version is unchanged.
+
+To prepare a release, change `SCRIPT_VERSION` to an unused version in a PR
+and update the version examples in this README. Merge after `Checks` passes.
+**Prepare release** automatically tags the merged commit and creates a draft
+with the archive, SHA256 checksum and release notes.
 
 Open **Releases**, review the draft's downloads and notes, then click
 **Publish release**. Creating a release yourself bypasses packaging.
 Existing tags and releases are never overwritten. If preparation fails,
-inspect the original CI run and any partially created tag or draft before
+inspect the original **Prepare release** run and any partial tag or draft before
 retrying that run. Immutable releases are supported.
 
-Protect `main` with required PRs and passing `Checks`, and restrict the `release`
-environment to `main`. If `v*` tag creation is restricted to automation, install
+Require up-to-date PRs with passing `Checks` on `main` and restrict the `release`
+environment to `main`. Bypassing branch protection can produce an untested
+draft because release preparation does not rerun CI.
+If `v*` tag creation is restricted to automation, install
 a GitHub App with **Contents: read and write**, allow it in the tag ruleset, and
 set `RELEASE_APP_CLIENT_ID` (environment variable) and `RELEASE_APP_PRIVATE_KEY`
 (environment secret) in GitHub's `release` environment.
