@@ -3,7 +3,7 @@
 set -Eeuo pipefail
 umask 077
 # Version of this tool, independent of the Nextcloud version being installed.
-readonly SCRIPT_VERSION='2.0.1'
+readonly SCRIPT_VERSION='2.1.0'
 
 usage() {
     printf 'Nextcloud Upgrade Script %s\n\n' "$SCRIPT_VERSION"
@@ -18,7 +18,7 @@ is required before maintenance mode, service changes or backups begin.
 
 Options are environment variables (pass them with sudo env):
   NEXTCLOUD_PATH          Installation directory (/var/www/nextcloud)
-  BACKUP_PATH             Existing recovery directory (/var/backups/nextcloud)
+  BACKUP_PATH             Application and database backup root (/var/backups/nextcloud)
   WEB_USER                Nextcloud/cron account (www-data)
   WEB_GROUP               Staged application group (primary group of WEB_USER)
   PHP_BIN                 PHP CLI executable, preferably absolute (php)
@@ -310,26 +310,23 @@ check_custom_apps() {
     done < "$workspace/extra-app-paths"
 }
 
-backup_data() {
-    log "Copying user data from $data_path; services remain stopped."
-    mkdir -- "$recovery/data.partial"
-    rsync -aHAX --numeric-ids -- "$data_path/" "$recovery/data.partial/"
+copy_verified() {
+    local source=$1 name=$2 partial="$recovery/$2.partial"
+    log "Copying $name from $source; services remain stopped."
+    mkdir -- "$partial"
+    rsync -aHAX --numeric-ids -- "$source/" "$partial/"
     # Read both copies to verify content and metadata, without modifying either.
-    rsync -aHAXnc --numeric-ids --delete --itemize-changes -- "$data_path/" "$recovery/data.partial/" > "$recovery/data.verify.log"
-    [[ ! -s $recovery/data.verify.log ]] || fail 'Data backup verification found differences; keep data.partial for inspection.'
-    sync -f "$recovery/data.partial"
-    mv -T -- "$recovery/data.partial" "$recovery/data"
-    log --success 'Data backup copied and verified.'
+    rsync -aHAXnc --numeric-ids --delete --itemize-changes -- "$source/" "$partial/" > "$recovery/$name.verify.log"
+    [[ ! -s $recovery/$name.verify.log ]] || fail "Verification found differences in $name; keep $partial for inspection."
+    sync -f "$partial"
+    mv -T -- "$partial" "$recovery/$name"
+    log --success "Copied and verified $name."
 }
 
 shell_quote() { printf "'%s'" "${1//\'/\'\\\'\'}"; }
 backup_stream() {
-    local file entries=(config database.sql.gz manifest preserved-paths phase)
+    local entries=(application database.sql.gz manifest preserved-paths phase)
     if [[ $manage_cron == yes ]]; then entries+=(cron.original cron.disabled); fi
-    for file in .htaccess .user.ini; do
-        if [[ -f $recovery/$file ]]; then entries+=("$file"); fi
-    done
-    if [[ -d $recovery/custom ]]; then entries+=(custom); fi
     if [[ $BACKUP_DATA == yes ]]; then entries+=(data data.verify.log); fi
     tar --acls --xattrs --numeric-owner -cf - -C "$recovery" -- "${entries[@]}"
 }
@@ -364,12 +361,33 @@ copy_backups_offsite() {
 
 # The data directory follows the code replacement by rename, never by chmod/copy.
 restore_internal_data() {
+    local rollback=$1
     [[ -n $data_relative ]] || return 0
-    if [[ -d $old_path/$data_relative && ! -e $NEXTCLOUD_PATH/$data_relative && ! -L $NEXTCLOUD_PATH/$data_relative ]]; then
+    if [[ -d $rollback/$data_relative && ! -e $NEXTCLOUD_PATH/$data_relative && ! -L $NEXTCLOUD_PATH/$data_relative ]]; then
         return 0
     fi
-    [[ ! -e $old_path/$data_relative && ! -L $old_path/$data_relative && -d $NEXTCLOUD_PATH/$data_relative && ! -L $NEXTCLOUD_PATH/$data_relative ]] || return 1
-    mv -T -- "$NEXTCLOUD_PATH/$data_relative" "$old_path/$data_relative" || return 1
+    [[ ! -e $rollback/$data_relative && ! -L $rollback/$data_relative && -d $NEXTCLOUD_PATH/$data_relative && ! -L $NEXTCLOUD_PATH/$data_relative ]] || return 1
+    mv -T -- "$NEXTCLOUD_PATH/$data_relative" "$rollback/$data_relative" || return 1
+}
+
+restore_application() {
+    local previous=$stage/previous
+    # Signals can arrive after either rename. Only use the original directory,
+    # never an incomplete copy, and reattach live data outside the backup root.
+    if [[ $(stat -c '%d:%i' "$NEXTCLOUD_PATH" 2>/dev/null) == "$app_identity" ]]; then
+        return 0
+    fi
+    if [[ ! -d $previous ]]; then
+        [[ $(stat -c '%d:%i' "$old_path") == "$app_identity" ]] || return 1
+        mv -T -- "$old_path" "$previous" || return 1
+    fi
+    [[ $(stat -c '%d:%i' "$previous") == "$app_identity" ]] || return 1
+    restore_internal_data "$previous" || return 1
+    if [[ -e $NEXTCLOUD_PATH ]]; then
+        mv -T -- "$NEXTCLOUD_PATH" "$stage/failed-release" || return 1
+    fi
+    mv -T -- "$previous" "$NEXTCLOUD_PATH" || return 1
+    sync -f "$parent"
 }
 
 # PHP is already required by Nextcloud; use it for structured data, not regex XML.
@@ -613,14 +631,8 @@ on_exit() {
                 safe=no
             else
                 stop_services || safe=no
-                if [[ $safe == yes && $replacement_started == yes && -d $old_path ]]; then
-                    restore_internal_data || safe=no
-                    if [[ $safe == yes && -e $NEXTCLOUD_PATH ]]; then
-                        mv -T -- "$NEXTCLOUD_PATH" "$stage/failed-release" || safe=no
-                    fi
-                    if [[ $safe == yes ]]; then
-                        mv -T -- "$old_path" "$NEXTCLOUD_PATH" || safe=no
-                    fi
+                if [[ $safe == yes && $replacement_started == yes ]]; then
+                    restore_application || safe=no
                 fi
                 if [[ $safe == yes ]]; then
                     [[ -d $data_path && $(stat -c '%d:%i' "$data_path") == "$data_identity" ]] || safe=no
@@ -710,7 +722,7 @@ data_path=$(realpath -e -- "$(config datadirectory)")
 [[ -d $data_path && $data_path != / && $data_path != *[[:cntrl:]]* ]] || fail 'Configured data directory must be an existing directory other than /.'
 [[ $data_path != "$NEXTCLOUD_PATH" && $NEXTCLOUD_PATH != "$data_path/"* ]] || fail 'Data directory must not contain the application.'
 data_identity=$(stat -c '%d:%i' "$data_path")
-[[ $BACKUP_PATH != "$data_path" && $BACKUP_PATH != "$data_path/"* ]] || fail 'Recovery backups must be outside the user-data directory.'
+[[ $BACKUP_PATH != "$data_path" && $BACKUP_PATH != "$data_path/"* && $data_path != "$BACKUP_PATH/"* ]] || fail 'Recovery backups must be outside the user-data directory and cannot contain it.'
 if [[ $data_path == "$NEXTCLOUD_PATH/"* ]]; then
     data_relative=${data_path#"$NEXTCLOUD_PATH/"}
     [[ $data_relative != config && $data_relative != config/* ]] || fail 'Data directory must be separate from configuration.'
@@ -898,6 +910,10 @@ for path in "${preserved_paths[@]}"; do
     printf '%s\n' "$path" >> "$workspace/preserved-paths"
     log "Preserving: $path"
 done
+# Compare mounts as well as devices (a bind mount can share a device).
+app_mount=$(stat -c '%d:%m' "$stage")
+backup_mount=$(stat -c '%d:%m' "$BACKUP_PATH")
+if [[ $app_mount != "$backup_mount" ]]; then need rsync; fi
 preserve_bytes=0
 for path in config "${preserved_paths[@]}"; do
     bytes=$(du -sb -- "$NEXTCLOUD_PATH/$path" | awk '{print $1}')
@@ -951,14 +967,19 @@ if [[ -n $BACKUP_SSH_DEST ]]; then
 fi
 # SQL can be larger than table storage; reserve raw + compressed dump headroom.
 check_backup_space() {
-    local bytes=$((db_bytes * 5 + preserve_bytes + data_bytes + 104857600))
-    local inodes=$((app_inodes + data_inodes + 1000))
-    # Packaging keeps the directory copy too; allow tar headers/ACLs per entry.
-    if [[ $BACKUP_ARCHIVE == yes ]]; then bytes=$((bytes * 2 + inodes * 4096)); fi
-    # The pending config/custom copies into staging also need room on a shared FS.
-    if [[ $(stat -c %d "$BACKUP_PATH") == "$(stat -c %d "$stage")" ]]; then
-        bytes=$((bytes + preserve_bytes)); inodes=$((inodes + app_inodes))
+    local bytes=$((db_bytes * 5 + data_bytes + 104857600))
+    local inodes=$((data_inodes + 1000))
+    if [[ $BACKUP_ARCHIVE == yes ]]; then
+        bytes=$((bytes * 2 + app_bytes + (inodes + app_inodes) * 4096))
     fi
+    # A rename reuses the original application blocks. A separate mount
+    # needs a full copy; staging space was checked on the application mount.
+    if [[ $app_mount == "$backup_mount" ]]; then
+        bytes=$((bytes + preserve_bytes))
+    else
+        bytes=$((bytes + app_bytes))
+    fi
+    inodes=$((inodes + app_inodes))
     check_space "$BACKUP_PATH" "$bytes" "$inodes"
 }
 data_bytes=0 data_inodes=0
@@ -1019,7 +1040,7 @@ read -r answer
 
 # Name each recovery set after its source version, including the build component.
 recovery=$(mktemp -d -p "$BACKUP_PATH" "upgrade-${current_version}-$(date -u +%Y%m%dT%H%M%SZ).XXXXXXXX")
-old_path="${NEXTCLOUD_PATH}.old.${recovery##*/}"
+old_path="$recovery/application"
 if [[ $manage_cron == yes ]]; then
     cp -- "$workspace/cron.original" "$workspace/cron.disabled" "$recovery/"
 fi
@@ -1027,6 +1048,7 @@ cp -- "$workspace/preserved-paths" "$recovery/preserved-paths"
 printf 'installation=%s\nprevious_version=%s\ntarget_version=%s\nold_application=%s\nstaging=%s\nworkspace=%s\ndatabase_type=%s\ndatabase_name=%s\nservice_manager=%s\nweb_service=%s\nphp_service=%s\n' \
     "$NEXTCLOUD_PATH" "$current_version" "$download_version" "$old_path" "$stage" "$workspace" "$db_type" "$db_name" "$SERVICE_MANAGER" "$WEB_SERVICE" "$PHP_SERVICE" > "$recovery/manifest"
 {
+    printf 'rollback_staging=%s\n' "$stage/previous"
     printf 'data_directory=%s\ndata_identity=%s\ninternal_data_relative=%s\nbackup_data=%s\n' "$data_path" "$data_identity" "$data_relative" "$BACKUP_DATA"
     printf 'backup_archive=%s\nbackup_ssh_destination=%s\n' "$BACKUP_ARCHIVE" "$BACKUP_SSH_DEST"
     printf 'web_user=%s\nweb_group=%s\nphp_binary=%s\n' "$WEB_USER" "$WEB_GROUP" "$PHP_BIN"
@@ -1089,18 +1111,7 @@ mv -T -- "$recovery/database.sql.gz.part" "$recovery/database.sql.gz"
 rm -- "$recovery/database.sql.part"
 [[ -z $credentials ]] || rm -f -- "$credentials"
 credentials=; unset db_password
-cp -a -- "$NEXTCLOUD_PATH/config" "$recovery/config"
-for file in .htaccess .user.ini; do
-    if [[ -f $NEXTCLOUD_PATH/$file ]]; then cp -aL -- "$NEXTCLOUD_PATH/$file" "$recovery/$file"; fi
-done
-for path in "${preserved_paths[@]}"; do
-    mkdir -p -- "$(dirname -- "$recovery/custom/$path")"
-    cp -aT -- "$NEXTCLOUD_PATH/$path" "$recovery/custom/$path"
-done
-if [[ $BACKUP_DATA == yes ]]; then backup_data; fi
-set_phase backups-ready 'Recovery backups are ready; application replacement has not started.' --success
-if [[ $BACKUP_ARCHIVE == yes ]]; then package_backups; fi
-if [[ -n $BACKUP_SSH_DEST ]]; then copy_backups_offsite; fi
+if [[ $BACKUP_DATA == yes ]]; then copy_verified "$data_path" data; fi
 # Reclassify after quiescing: config or overrides may have changed since preflight.
 prepare_local_files apply
 for path in "${preserved_paths[@]}"; do
@@ -1116,13 +1127,27 @@ find "$stage/nextcloud" -type f -exec chmod 640 {} +
 [[ $(stat -c %d "$NEXTCLOUD_PATH") == "$(stat -c %d "$stage/nextcloud")" ]] || fail 'Replacement must remain on the same filesystem.'
 sync -f "$recovery"
 set_phase replacing 'Replacing application with same-filesystem renames.'
+app_identity=$(stat -c '%d:%i' "$NEXTCLOUD_PATH")
 replacement_started=yes
-mv -T -- "$NEXTCLOUD_PATH" "$old_path"
+mv -T -- "$NEXTCLOUD_PATH" "$stage/previous"
 mv -T -- "$stage/nextcloud" "$NEXTCLOUD_PATH"
 if [[ -n $data_relative ]]; then
-    mv -T -- "$old_path/$data_relative" "$NEXTCLOUD_PATH/$data_relative"
+    mv -T -- "$stage/previous/$data_relative" "$NEXTCLOUD_PATH/$data_relative"
 fi
+[[ $(stat -c '%d:%i' "$data_path") == "$data_identity" ]] || fail 'Live data directory changed during replacement.'
 sync -f "$parent"
+set_phase application-backup 'Saving the previous application without live user data.'
+[[ $(stat -c '%d:%m' "$recovery") == "$backup_mount" ]] || fail 'Backup mount changed during preparation.'
+if [[ $app_mount == "$backup_mount" ]]; then
+    mv -T -- "$stage/previous" "$old_path"
+    [[ $(stat -c '%d:%i' "$old_path") == "$app_identity" ]] || fail 'Application backup was not a rename.'
+else
+    copy_verified "$stage/previous" application
+fi
+[[ -f $old_path/occ && -f $old_path/config/config.php ]] || fail 'Application backup is incomplete.'
+set_phase backups-ready 'Application and database backups are ready.' --success
+if [[ $BACKUP_ARCHIVE == yes ]]; then package_backups; fi
+if [[ -n $BACKUP_SSH_DEST ]]; then copy_backups_offsite; fi
 set_phase migration-started 'Starting database migration; automatic application rollback ends here.'
 migration_started=yes
 # Record this boundary before launching a command that can change the database.
