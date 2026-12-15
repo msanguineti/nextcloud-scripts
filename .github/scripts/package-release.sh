@@ -17,12 +17,16 @@ version=$(sed -n "s/^readonly SCRIPT_VERSION='\([^']*\)'$/\1/p" "$source_root/ne
     printf 'Release tag %s does not match script version %s.\n' "$tag" "$version" >&2
     exit 1
 }
+grep -Fxq "readonly SCRIPT_VERSION='$version'" "$source_root/nextcloud-backup-cleanup.sh" || {
+    printf 'Cleanup and upgrade versions must match.\n' >&2
+    exit 1
+}
 output=${2:-dist}
 package="nextcloud-upgrade-$tag"
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 mkdir -- "$work/$package"
-install -m 0755 -- "$source_root/nextcloud-upgrade.sh" "$work/$package/nextcloud-upgrade.sh"
+install -m 0755 -- "$source_root/nextcloud-upgrade.sh" "$source_root/nextcloud-backup-cleanup.sh" "$work/$package/"
 install -m 0644 -- "$source_root/README.md" "$source_root/LICENSE.md" "$work/$package/"
 # Stable metadata makes rebuilding the same release produce the same checksum.
 tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \

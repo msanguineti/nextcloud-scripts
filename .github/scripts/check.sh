@@ -3,7 +3,7 @@
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.."
 
-scripts=(nextcloud-upgrade.sh .github/scripts/*.sh)
+scripts=(nextcloud-upgrade.sh nextcloud-backup-cleanup.sh .github/scripts/*.sh)
 for script in "${scripts[@]}"; do bash -n "$script"; done
 shellcheck "${scripts[@]}"
 

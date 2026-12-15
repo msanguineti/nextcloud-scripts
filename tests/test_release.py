@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PACKAGER = ROOT / '.github/scripts/package-release.sh'
 VERSION = re.search(r"^readonly SCRIPT_VERSION='([^']+)'$", (ROOT / 'nextcloud-upgrade.sh').read_text(), re.M).group(1)
 TAG = 'v' + VERSION
+PACKAGE_FILES = ('nextcloud-upgrade.sh', 'nextcloud-backup-cleanup.sh', 'README.md', 'LICENSE.md')
 
 
 class ReleaseTests(unittest.TestCase):
@@ -42,8 +43,8 @@ class ReleaseTests(unittest.TestCase):
             subprocess.run(['sha256sum', '-c', archive.name + '.sha256'], cwd=output, check=True, capture_output=True)
             prefix = 'nextcloud-upgrade-' + TAG
             with tarfile.open(archive) as saved:
-                self.assertEqual(set(saved.getnames()), {prefix, *(prefix + '/' + name for name in ('nextcloud-upgrade.sh', 'README.md', 'LICENSE.md'))})
-                for name in ('nextcloud-upgrade.sh', 'README.md', 'LICENSE.md'):
+                self.assertEqual(set(saved.getnames()), {prefix, *(prefix + '/' + name for name in PACKAGE_FILES)})
+                for name in PACKAGE_FILES:
                     entry = saved.getmember(prefix + '/' + name)
                     self.assertTrue(entry.isfile())
                     self.assertEqual(entry.mode, 0o755 if name.endswith('.sh') else 0o644)
@@ -54,6 +55,9 @@ class ReleaseTests(unittest.TestCase):
             subprocess.run(['install', '-m', '0755', str(restored / prefix / 'nextcloud-upgrade.sh'), str(installed)], check=True)
             version = subprocess.run([str(installed), '--version'], check=True, capture_output=True, text=True)
             self.assertEqual(version.stdout, f'nextcloud-upgrade {VERSION}\n')
+            cleanup = restored / prefix / 'nextcloud-backup-cleanup.sh'
+            self.assertEqual(subprocess.check_output([cleanup, '--version'], text=True), f'nextcloud-backup-cleanup {VERSION}\n')
+            self.assertIn('--dry-run', subprocess.check_output([cleanup, '--help'], text=True))
             subprocess.run(['/bin/bash', str(PACKAGER), TAG, str(output)], check=True, capture_output=True)
             self.assertEqual(archive.read_bytes(), first_build)
 
@@ -70,8 +74,10 @@ class ReleaseTests(unittest.TestCase):
         root = Path(directory)
         scripts = root / '.github/scripts'
         scripts.mkdir(parents=True)
-        for name in ('nextcloud-upgrade.sh', 'README.md', 'LICENSE.md'):
+        for name in PACKAGE_FILES:
             shutil.copyfile(ROOT / name, root / name)
+        cleanup = root / 'nextcloud-backup-cleanup.sh'
+        cleanup.write_text(cleanup.read_text().replace(f"SCRIPT_VERSION='{VERSION}'", f"SCRIPT_VERSION='{version}'"))
         script = root / 'nextcloud-upgrade.sh'
         source = script.read_text()
         script.write_text(source.replace(f"SCRIPT_VERSION='{VERSION}'", f"SCRIPT_VERSION='{previous}'"))
@@ -108,7 +114,7 @@ else: raise AssertionError(args)
 ''')
         gh.chmod(0o755)
         subprocess.run(['git', '-c', 'init.defaultBranch=main', 'init', '--quiet', str(root)], check=True)
-        subprocess.run(['git', '-C', str(root), 'add', 'nextcloud-upgrade.sh', 'README.md', 'LICENSE.md', '.github'], check=True)
+        subprocess.run(['git', '-C', str(root), 'add', *PACKAGE_FILES, '.github'], check=True)
         def commit_fixture():
             subprocess.run(['git', '-C', str(root), '-c', 'user.name=Release test', '-c', 'user.email=release@example.invalid',
                             '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', 'commit', '-am', 'Release fixture', '--quiet'], check=True)

@@ -14,7 +14,7 @@ mode=$1
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.."
 commit=$(git rev-parse --verify HEAD)
 [[ $commit == "$GITHUB_SHA" ]] || fail 'Checkout differs from the commit selected for this release.'
-git diff --quiet HEAD -- nextcloud-upgrade.sh README.md LICENSE.md .github || fail 'Release files differ from the selected commit.'
+git diff --quiet HEAD -- nextcloud-upgrade.sh nextcloud-backup-cleanup.sh README.md LICENSE.md .github || fail 'Release files differ from the selected commit.'
 script_version() {
     git show "$1:nextcloud-upgrade.sh" | sed -n "s/^readonly SCRIPT_VERSION='\([^']*\)'$/\1/p"
 }
