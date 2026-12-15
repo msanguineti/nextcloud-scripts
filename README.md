@@ -12,7 +12,7 @@ application for recovery. Data backups and off-server copies are optional.
 - MariaDB/MySQL or PostgreSQL, with the matching client and dump tools installed.
 - Bash, GNU tools, PHP CLI with SimpleXML, `sudo`, `curl`, `pgrep`, `flock`,
   `findmnt`, `tar` and `bzip2`. Account cron management also needs `crontab`.
-- Monit for the default service manager, or `SERVICE_MANAGER=systemd`.
+- Monit only when using the optional `SERVICE_MANAGER=monit` backend.
 - Space for the release, staged application and selected backups.
 
 ZIP releases need `unzip`/`zipinfo`. Data backups need `rsync` and a destination
@@ -36,7 +36,7 @@ Download the archive and checksum from
 [Releases](https://github.com/msanguineti/nextcloud-scripts/releases). For example:
 
 ```bash
-release=v1.1.0
+release=v2.0.0
 url="https://github.com/msanguineti/nextcloud-scripts/releases/download/$release"
 curl --fail --location --remote-name "$url/nextcloud-upgrade-$release.tar.gz"
 curl --fail --location --remote-name "$url/nextcloud-upgrade-$release.tar.gz.sha256"
@@ -66,6 +66,11 @@ installation command. Release packages require neither Git nor Docker.
 
 ## Usage
 
+**Upgrading from v1.x?** Starting with v2.0.0, systemd is the default service
+manager. If Monit starts or restarts your web or PHP services, set
+`SERVICE_MANAGER=monit` in your upgrade commands and automation. See
+[Services and background jobs](#services-and-background-jobs).
+
 Before upgrading:
 
 - Check the target release's [requirements](https://docs.nextcloud.com/server/stable/admin_manual/installation/system_requirements.html)
@@ -73,6 +78,11 @@ Before upgrading:
   including CLI/web PHP versions, extensions and database compatibility.
 - Check third-party app compatibility and disable incompatible apps.
 - Confirm your data backup is current, or enable `BACKUP_DATA=yes`.
+- If application data or backups reside on mounted storage (such as NFS or
+  Amazon EFS), verify the expected filesystem is mounted and accessible before
+  upgrading. The script checks data-directory identity for changes during the
+  run, but does not validate the expected mount source. Run any site-specific
+  storage health checks before invoking the script.
 - Pause systemd timers, system cron entries and external CLI workers. The script
   manages account crontab entries only in cron mode. Stopping shared web/PHP
   services also interrupts other sites using them.
@@ -119,12 +129,22 @@ Coloured `[✓]`, `[!]` and `[x]` indicate success, warnings and errors. Use
 
 ## Services and background jobs
 
-Defaults are Monit, Nginx, PHP 8.4 FPM and `www-data`. Keep
-`SERVICE_MANAGER=monit` when Monit supervises the selected services. Monit names
-must match their systemd units. Services must already be running and, with
-Monit, monitored. Start with maintenance mode disabled.
+Defaults are systemd, Nginx, PHP 8.4 FPM and `www-data`. Use the default
+backend when systemd manages service startup, shutdown and recovery, including
+when Monit is used only for health checks and alerts. Services must already be
+running. Start with maintenance mode disabled.
 
-For Nginx/PHP-FPM managed directly by systemd:
+For an installation where Monit manages the selected services:
+
+```bash
+sudo env SERVICE_MANAGER=monit nextcloud-upgrade
+```
+
+In Monit mode, the selected service names must match their systemd units and
+already be monitored by Monit with working start and stop actions. Functional
+health checks alone are not suitable as service targets.
+
+For older script versions that default to Monit, explicitly select systemd:
 
 ```bash
 sudo env SERVICE_MANAGER=systemd nextcloud-upgrade
@@ -139,7 +159,18 @@ sudo env SERVICE_MANAGER=systemd WEB_SERVICE=apache2 PHP_SERVICE=none nextcloud-
 Use `WEB_SERVICE=httpd` if that is your service name. For separate PHP-FPM, set
 `PHP_SERVICE` to its unit name. Set `WEB_USER`, `WEB_GROUP` and `PHP_BIN` to match
 your installation. In systemd mode, pause other supervisors or activation
-mechanisms that could restart these services.
+mechanisms that could restart these services. Systemd restart-on-failure
+policies do not restart services following an intentional `systemctl stop`.
+
+The script does not suppress monitoring alerts. Alert-only monitoring can
+remain active during the upgrade: expect temporary service, HTTP, PHP-FPM
+and possibly TLS check failures, followed by recovery notifications where
+configured. Configuration-integrity monitoring may also report changes to
+Nextcloud configuration. Investigate failures that persist after the upgrade.
+Do not disable unrelated infrastructure monitoring.
+
+After the upgrade, verify the relevant service and application health checks
+have returned to normal. Allow for the monitoring system's polling interval.
 
 The script detects and preserves your background-job setting:
 
@@ -221,14 +252,22 @@ separately. Files ending in `.part` or `.partial` are incomplete.
 
 - **Before database migration:** the script attempts to restore the original
   application and resume normal operation. Check the reported result.
-- **After migration starts:** services remain stopped and maintenance enabled.
-  Restore the matching database, configuration and application version. Restore
-  data too if it changed or was lost.
+- **After migration starts:** the script attempts to keep services stopped and
+  maintenance enabled. Confirm both before recovery. Restore the matching
+  database, configuration and application version. Restore data too if it
+  changed or was lost.
 
 Do not rerun blindly. Read `BACKUP_PATH/upgrade-active` and the referenced
 recovery directory's `manifest`, `phase`, `failure` and `upgrade.log`. Resolve the
 failure before removing the active marker. After a reboot, check that access is
 blocked; the marker prevents another upgrade but does not stop services starting.
+
+The `manifest` records the service manager and the web/PHP service names used
+for the attempt. Use that backend for manual service control: `systemctl` in
+systemd mode, or `monit` in Monit mode. Stop the web frontend before a separate
+PHP runtime, and start the PHP runtime before the frontend. Confirm the actual
+unit states with `systemctl`. Keep access blocked until recovery is complete;
+monitoring alerts alone do not control services in systemd mode.
 
 To inspect and extract a recovery bundle into an empty directory:
 
@@ -289,7 +328,7 @@ Pass settings with `sudo env NAME=value ... nextcloud-upgrade`.
 | --- | --- | --- |
 | `NEXTCLOUD_PATH` | `/var/www/nextcloud` | Installation directory. |
 | `BACKUP_PATH` | `/var/backups/nextcloud` | Recovery backup destination. |
-| `SERVICE_MANAGER` | `monit` | `monit` or `systemd`. |
+| `SERVICE_MANAGER` | `systemd` | `systemd` or `monit`. |
 | `WEB_SERVICE` | `nginx` | Web-server service name. |
 | `PHP_SERVICE` | `php8.4-fpm` | PHP-FPM service, or `none` for embedded PHP. |
 | `WEB_USER` | `www-data` | HTTP account and owner of the managed crontab. |
@@ -367,7 +406,7 @@ set `RELEASE_APP_CLIENT_ID` (environment variable) and `RELEASE_APP_PRIVATE_KEY`
 To build a local package:
 
 ```bash
-bash .github/scripts/package-release.sh v1.1.0
+bash .github/scripts/package-release.sh v2.0.0
 ```
 
 Downloads are written to `dist/`.
