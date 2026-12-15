@@ -1,9 +1,12 @@
-# Nextcloud Upgrade Script
+# Nextcloud upgrade and backup cleanup
 
 Upgrade an archive-based Nextcloud installation from the command line. The
 script downloads a stable release, manages maintenance mode and services,
 and saves the previous application and database together before migration.
 User data backups and off-server copies are optional.
+
+Use [manual backup cleanup](#manual-backup-cleanup) to review, compress and
+remove older recovery sets. Upgrades never run cleanup automatically.
 
 ## Requirements
 
@@ -37,7 +40,7 @@ Download the archive and checksum from
 [Releases](https://github.com/msanguineti/nextcloud-scripts/releases). For example:
 
 ```bash
-release=v2.1.0
+release=v2.2.0
 url="https://github.com/msanguineti/nextcloud-scripts/releases/download/$release"
 curl --fail --location --remote-name "$url/nextcloud-upgrade-$release.tar.gz"
 curl --fail --location --remote-name "$url/nextcloud-upgrade-$release.tar.gz.sha256"
@@ -46,7 +49,7 @@ tar -xzf "nextcloud-upgrade-$release.tar.gz"
 cd "nextcloud-upgrade-$release"
 ```
 
-Verify the checksum succeeds before extracting. The package contains the script,
+Verify the checksum succeeds before extracting. The package contains both scripts,
 README and license. Alternatively, clone the repository:
 
 ```bash
@@ -54,18 +57,20 @@ git clone https://github.com/msanguineti/nextcloud-scripts.git
 cd nextcloud-scripts
 ```
 
-Install the script and create the default backup directory:
+Install the commands and create the default backup directory:
 
 ```bash
 sudo install -o root -g root -m 0755 nextcloud-upgrade.sh /usr/local/sbin/nextcloud-upgrade
+sudo install -o root -g root -m 0755 nextcloud-backup-cleanup.sh /usr/local/sbin/nextcloud-backup-cleanup
 sudo install -d -o root -g root -m 0700 /var/backups/nextcloud
 nextcloud-upgrade --version
+nextcloud-backup-cleanup --version
 ```
 
 To update, download a newer release or update your checkout, then repeat the
-installation command. Release packages require neither Git nor Docker.
+installation commands. Release packages require neither Git nor Docker.
 
-## Usage
+## Upgrading Nextcloud
 
 **Upgrading from v1.x?** Starting with v2.0.0, systemd is the default service
 manager. If Monit starts or restarts your web or PHP services, set
@@ -341,7 +346,82 @@ files are included; blank lines and comments are ignored. Do not list data or
 paths already preserved automatically. Absolute paths, overlapping paths,
 paths through symlinks and conflicts with release content are rejected.
 
-## Options
+## Manual backup cleanup
+
+Run cleanup on the Nextcloud host after verifying the upgrade. Check that the
+expected filesystems are mounted and that no one else is modifying the backups.
+The default plan keeps the newest recovery directory, compresses the second
+newest to `upgrade-….tar.gz` and deletes older eligible sets.
+
+```bash
+sudo nextcloud-backup-cleanup --dry-run
+sudo nextcloud-backup-cleanup
+```
+
+**Each action applies to the whole set, including any user data backup.**
+Check the `data=yes` entries before typing `DELETE` at the terminal. Any other
+answer cancels. There is no unattended mode. The script never schedules
+cleanup or manages external snapshots such as AWS Backup recovery points.
+
+Use the same `NEXTCLOUD_PATH`, `BACKUP_PATH`, `WEB_USER` and `PHP_BIN` settings
+as for the upgrade. For example, to keep two recent directories and three
+additional compressed sets on mounted storage, preview with:
+
+```bash
+sudo env BACKUP_PATH=/mnt/backups/nextcloud KEEP_UNCOMPRESSED=2 KEEP_COMPRESSED=3 \
+    nextcloud-backup-cleanup --dry-run
+```
+
+Repeat with the same settings and omit `--dry-run` to confirm. Use `--help`
+for defaults and `--version` to check the installed version.
+
+| Cleanup setting | Default | Behaviour |
+| --- | --- | --- |
+| `KEEP_UNCOMPRESSED` | `1` | Keep at least one recent set as-is. Increasing this count does not unpack existing archives. |
+| `KEEP_COMPRESSED` | `1` | Keep this many additional sets compressed. Use `0` to remove everything older than the first group. |
+| `BACKUP_SSH_DEST` | Unset | Include this SSH destination in the plan. Omit it for local or mounted storage only. |
+
+Cleanup orders sets by the UTC timestamp in the name. It leaves recognised
+pre-v2.1.0 layouts out of the counts. It shares the upgrade lock, checks live
+Nextcloud status and requires the newest local set to match the installed
+version. An active marker, failed or incomplete local upgrade, unknown layout,
+duplicate timestamp or mount inside a set stops cleanup. Inspect such entries
+before retrying. Do not remove a recovery marker just to run cleanup.
+
+For SSH, pass the exact destination used at upgrade time. The script never
+contacts servers named only in a manifest. Preview both destinations or just
+the SSH copies with:
+
+```bash
+sudo env BACKUP_SSH_DEST=backup@backup-server:/srv/backups/nextcloud \
+    nextcloud-backup-cleanup --dry-run
+sudo env BACKUP_SSH_DEST=backup@backup-server:/srv/backups/nextcloud \
+    nextcloud-backup-cleanup --remote-only --dry-run
+```
+
+The same counts apply independently to each destination. Remote sets start
+as `.tar` files and compress to `.tar.gz`. The SSH archives record
+`backups-ready` because they are sent before migration. They do not prove
+that an upgrade succeeded. Check the remote plan even if the local plan is
+correct. Both inventories are inspected before confirmation. Remote changes
+run first and can remain in place if a later step fails.
+
+Use a private, dedicated directory per installation owned by the account
+performing cleanup (root locally or the SSH account remotely). Group and
+other write access are refused. SSH needs a verified host key, noninteractive
+authentication and permission to run Bash and manage the remote files.
+Both hosts need Bash 4.4+, GNU tar, gzip, GNU coreutils and findutils, awk,
+grep, cmp, findmnt and flock. Compression needs temporary space and hard link
+support. It verifies the new archive before removing its source. If interrupted,
+inspect any duplicates and temporary files before another run.
+
+Local cleanup archives contain the entire named recovery directory. Remote
+archives contain the recovery files directly, like `backup.tar`. Inspect the
+archive with `tar -tzf` and restore into an empty directory with
+`tar --acls --xattrs --numeric-owner -xzpf`. Check the contents before
+following the [recovery instructions](#failed-upgrades).
+
+## Upgrade options
 
 Pass settings with `sudo env NAME=value ... nextcloud-upgrade`.
 
@@ -408,6 +488,7 @@ sequential tests.
 
 ### Code and releases
 
+`nextcloud-backup-cleanup.sh` implements manual retention.
 `nextcloud-upgrade.sh` contains the upgrade and recovery functions. `set_phase`
 records recovery state; `on_exit` handles failures and interruption. Database
 migration marks the boundary for manual recovery.
@@ -416,7 +497,7 @@ CI runs the full test suite on PRs targeting `main` and on manual CI runs.
 After a merge, **Prepare release** compares `SCRIPT_VERSION` before and after
 the push to `main`. It skips packaging if the version is unchanged.
 
-To prepare a release, change `SCRIPT_VERSION` to an unused version in a PR
+To prepare a release, change `SCRIPT_VERSION` in both scripts to the same unused version in a PR
 and update the version examples in this README. Merge after `Checks` passes.
 **Prepare release** automatically tags the merged commit and creates a draft
 with the archive, SHA256 checksum and release notes.
@@ -438,7 +519,7 @@ set `RELEASE_APP_CLIENT_ID` (environment variable) and `RELEASE_APP_PRIVATE_KEY`
 To build a local package:
 
 ```bash
-bash .github/scripts/package-release.sh v2.1.0
+bash .github/scripts/package-release.sh v2.2.0
 ```
 
 Downloads are written to `dist/`.
