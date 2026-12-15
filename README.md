@@ -1,9 +1,9 @@
 # Nextcloud Upgrade Script
 
 Upgrade an archive-based Nextcloud installation from the command line. The
-script downloads a stable release, backs up the database and configuration,
-manages maintenance mode and services, and runs the upgrade. It keeps the old
-application for recovery. Data backups and off-server copies are optional.
+script downloads a stable release, manages maintenance mode and services,
+and saves the previous application and database together before migration.
+User data backups and off-server copies are optional.
 
 ## Requirements
 
@@ -15,7 +15,8 @@ application for recovery. Data backups and off-server copies are optional.
 - Monit only when using the optional `SERVICE_MANAGER=monit` backend.
 - Space for the release, staged application and selected backups.
 
-ZIP releases need `unzip`/`zipinfo`. Data backups need `rsync` and a destination
+ZIP releases need `unzip`/`zipinfo`. Data backups and application backups to
+a separate mount need `rsync` and a destination
 supporting Unix ownership, permissions, ACLs and extended attributes. SSH backup
 destinations need `tar` and GNU `sync` on the remote server.
 
@@ -36,7 +37,7 @@ Download the archive and checksum from
 [Releases](https://github.com/msanguineti/nextcloud-scripts/releases). For example:
 
 ```bash
-release=v2.0.1
+release=v2.1.0
 url="https://github.com/msanguineti/nextcloud-scripts/releases/download/$release"
 curl --fail --location --remote-name "$url/nextcloud-upgrade-$release.tar.gz"
 curl --fail --location --remote-name "$url/nextcloud-upgrade-$release.tar.gz.sha256"
@@ -188,8 +189,17 @@ during downtime. Cron mode without an account crontab is allowed with a warning.
 
 ## Backups
 
-Database and configuration backups are always created. **Data backup is off by
-default.** Database settings and the data directory are read from Nextcloud.
+Each upgrade saves the previous application and matching database dump in
+one recovery directory under `/var/backups/nextcloud`. Set `BACKUP_PATH` to
+choose another root. **User data backup is off by default.** If you already
+back up the data directory separately, for example on EFS, the default command
+does not copy it. Check that you can restore compatible data if needed.
+
+On the same mount the script renames the original application directory and
+verifies its identity. On a separate mount it copies the application and
+checks the contents and metadata with `rsync`. Allow space and downtime for
+that copy. Database migration starts only after the application, database
+and any requested data backup, archive and SSH transfer are ready.
 
 To back up data and create a recovery bundle on a mounted destination:
 
@@ -199,7 +209,7 @@ sudo env BACKUP_PATH=/mnt/backups/nextcloud \
 ```
 
 Create the destination first, owned by root and not writable by group or others.
-It must be outside the installation and data directories. Check that a mounted
+It must not overlap the installation or data directories. Check that a mounted
 destination is actually mounted before running the script.
 
 Local storage, including `/var/backups/nextcloud`, is supported. An off-server
@@ -237,21 +247,30 @@ Each confirmed run creates
 | Item | Contents |
 | --- | --- |
 | `database.sql.gz` | Pre-upgrade database dump. |
-| `config/`, `.htaccess`, `.user.ini` | Configuration and server overrides, when present. |
-| `custom/` | Preserved apps, themes and selected files. |
+| `application/` | Complete previous installation except the live data directory. Includes `config/`, server overrides, apps, themes and files omitted from the new installation. |
 | `data/` | Data copy, only with `BACKUP_DATA=yes`. |
 | `backup.tar`, `backup.tar.sha256` | Optional recovery bundle and checksum. |
 | `manifest`, `phase`, `failure`, `upgrade.log` | Versions, paths, background-job mode, status and diagnostic output, when available. |
 | `cron.original`, `cron.disabled` | Account cron snapshots, when account cron is managed. |
 
-The previous application remains beside the installation as `.old.upgrade-…`.
-Bundles and SSH archives contain the backup set; keep the old application
-separately. Files ending in `.part` or `.partial` are incomplete.
+Local bundles and SSH archives include `application/` and the matching database
+dump. They include `data/` only when requested. Files and directories ending in
+`.part` or `.partial` are incomplete.
+
+After verifying an upgrade, you can remove an older completed recovery directory
+as a unit when you no longer need that rollback point. Never delete an attempt
+referenced by `upgrade-active`. Upgrades before v2.1.0 used a different layout.
+Their `.old.upgrade-…` directories remain beside the installation and must be
+managed separately. Update any restore scripts that expect top-level `config/`
+or `custom/` directories.
 
 ### Failed upgrades
 
 - **Before database migration:** the script attempts to restore the original
-  application and resume normal operation. Check the reported result.
+  application and resume normal operation. A successful rollback may move
+  `application/` back into service. Check the reported result. If interrupted
+  during replacement, inspect `rollback_staging` and `old_application` in the
+  manifest before cleanup. Staging may still contain the original or live data.
 - **After migration starts:** the script attempts to keep services stopped and
   maintenance enabled. Confirm both before recovery. Restore the matching
   database, configuration and application version. Restore data too if it
@@ -279,8 +298,10 @@ sudo tar --acls --xattrs --numeric-owner -xpf backup.tar -C /path/to/empty/resto
 ```
 
 Follow [Nextcloud's restore guide](https://docs.nextcloud.com/server/stable/admin_manual/maintenance/restore.html).
-Import SQL into a clean database and use the application version recorded in
-`manifest`. Check ownership and restore compatible custom files before resuming
+Restore `application/` with its matching `database.sql.gz` imported into a clean
+database. Preserve the live data directory before replacing any installation
+that contains it. Put it back at the path recorded in `manifest` or restore a
+compatible backup. Check ownership and maintenance mode before resuming
 services and background jobs. If the data backup is outdated, follow the guide's
 client-synchronization instructions. Configuration and SQL cannot recover lost
 user files. Keep recovery files until the upgraded installation is verified.
@@ -417,7 +438,7 @@ set `RELEASE_APP_CLIENT_ID` (environment variable) and `RELEASE_APP_PRIVATE_KEY`
 To build a local package:
 
 ```bash
-bash .github/scripts/package-release.sh v2.0.1
+bash .github/scripts/package-release.sh v2.1.0
 ```
 
 Downloads are written to `dist/`.

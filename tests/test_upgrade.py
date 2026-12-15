@@ -97,6 +97,9 @@ if name == 'sudo':
     elif a[0] == 'upgrade':
         assert all(state == 'inactive' for state in load('services').values())
         assert cron_stopped()
+        recovery = pathlib.Path((pathlib.Path(os.environ['BACKUP_PATH']) / 'upgrade-active').read_text().strip())
+        assert (recovery / 'application/occ').read_text() == 'old-code'
+        assert (recovery / 'database.sql.gz').is_file()
         if os.environ.get('DATA_DIRECTORY'):
             assert (pathlib.Path(os.environ['DATA_DIRECTORY']) / 'sentinel').read_text() == 'Never modify or duplicate EFS data'
         s['version'] = '34.0.1.0'
@@ -204,7 +207,7 @@ elif name == 'crontab':
         if not (root / 'cron').exists(): print('no crontab for ' + args[1], file=sys.stderr); die(1)
         sys.stdout.write((root / 'cron').read_text())
     else:
-        src = pathlib.Path(args[2]); assert str(src).startswith((str(root / 'var-tmp/nextcloud-upgrade.'), str(root / 'backups')))
+        src = pathlib.Path(args[2]); assert str(src).startswith((str(root / 'var-tmp/nextcloud-upgrade.'), os.environ['BACKUP_PATH'] + '/upgrade-'))
         event('cron write')
         fail_once('cron-write')
         (root / 'cron').write_bytes(src.read_bytes())
@@ -259,7 +262,10 @@ elif name == 'getent':
     if mode == 'unknown-group': die(2)
     print(args[1] + ':x:33:')
 elif name == 'stat':
-    if args[:2] == ['-c', '%u']: print('0')
+    if (args[:2] == ['-c', '%d:%m'] and os.environ.get('SEPARATE_BACKUP_MOUNT') and
+            pathlib.Path(args[-1]).is_relative_to(os.environ['BACKUP_PATH'])):
+        print('2:/backup-mount')
+    elif args[:2] == ['-c', '%u']: print('0')
     else: os.execv(os.environ['REAL_STAT'], [os.environ['REAL_STAT'], *args])
 elif name == 'df':
     if mode == 'space': print('Filesystem 1-blocks Used Available Capacity Mounted on\nfixture 1 1 0 100% /')
@@ -268,9 +274,15 @@ elif name == 'df':
         print('Filesystem 1-blocks Used Available Capacity Mounted on\nfixture 999999999 1 105000000 1% /')
     else: os.execv(os.environ['REAL_DF'], [os.environ['REAL_DF'], *args])
 elif name == 'mv':
+    if args[-2].endswith('/previous') and args[-1].endswith('/application'):
+        fail_once('application-rename')
+        if mode == 'after-application-rename':
+            import subprocess
+            subprocess.run([os.environ['REAL_MV'], *args], check=True)
+            die(28)
     if args[-2].endswith('/data.partial'): fail_once('data-backup-rename')
     data = os.environ.get('DATA_DIRECTORY', str(root / 'storage'))
-    if 'nextcloud.old.' in args[-2] and args[-1] == data:
+    if '/previous/' in args[-2] and args[-1] == data:
         event('data move')
         fail_once('data-move')
         if mode in ('after-data-move', 'data-rollback', 'signal-after-data-move', 'kill-after-data-move'):
@@ -279,16 +291,15 @@ elif name == 'mv':
             if mode == 'signal-after-data-move': os.kill(int(os.environ['UPGRADE_PID']), signal.SIGTERM); time.sleep(.2); die(143)
             if mode == 'kill-after-data-move': os.kill(int(os.environ['UPGRADE_PID']), signal.SIGKILL); die(137)
             die(28)
-    if mode == 'data-rollback' and args[-2] == data and 'nextcloud.old.' in args[-1]: die(29)
+    if mode == 'data-rollback' and args[-2] == data and '/previous/' in args[-1]: die(29)
     if args[-2] == str(root / 'nextcloud'): fail_once('old-rename')
-    if mode == 'rollback-rename' and 'nextcloud.old.' in args[-2] and args[-1] == str(root / 'nextcloud'): die(29)
+    if mode == 'rollback-rename' and args[-2].endswith('/previous') and args[-1] == str(root / 'nextcloud'): die(29)
     if '.nextcloud-stage.' in args[-2] and args[-2].endswith('/nextcloud'):
         if mode == 'kill-between-renames': os.kill(int(os.environ['UPGRADE_PID']), signal.SIGKILL); die(137)
         if mode == 'rollback-rename': die(28)
         fail_once('new-rename')
     os.execv(os.environ['REAL_MV'], [os.environ['REAL_MV'], *args])
 elif name == 'cp':
-    if args[-2].endswith('/config') and '/backups/' in args[-1]: fail_once('config-backup')
     if args[-2] == str(root / 'nextcloud/local.txt') and '.nextcloud-stage.' in args[-1]: fail_once('custom-copy')
     os.execv(os.environ['REAL_CP'], [os.environ['REAL_CP'], *args])
 elif name == 'tar':
@@ -300,6 +311,12 @@ elif name == 'gzip':
     if '-c' in args: fail_once('compress')
     os.execv(os.environ['REAL_GZIP'], [os.environ['REAL_GZIP'], *args])
 elif name == 'rsync':
+    if args[-1].endswith('/application.partial/'):
+        event('application verify' if '-aHAXnc' in args else 'application copy')
+        if '-aHAXnc' in args and mode == 'application-corrupt':
+            (pathlib.Path(args[-1]) / 'occ').write_text('bad-code')
+        fail_once('application-copy')
+        os.execv(os.environ['REAL_RSYNC'], [os.environ['REAL_RSYNC'], *args])
     event('data verify' if '-aHAXnc' in args else 'data copy')
     assert load('status')['maintenance']
     assert all(state == 'inactive' for state in load('services').values())
@@ -525,7 +542,7 @@ class UpgradeScenarios(UpgradeFixture):
                 self.assertEqual(os.readlink(nested / 'link'), '.hidden')
                 recovery = next((f.root / 'backups').glob('upgrade-*/manifest')).parent
                 for name, content in old.items():
-                    self.assertEqual((recovery / name).read_text(), content)
+                    self.assertEqual((recovery / 'application' / name).read_text(), content)
 
     def test_modified_shipped_files_are_retained_with_a_warning(self):
         f, _, _ = self.stock_file_fixture()
@@ -652,7 +669,7 @@ class UpgradeScenarios(UpgradeFixture):
         self.assertEqual(self.run_upgrade().returncode, 0, self.output)
         self.assertEqual(os.readlink(link), 'custom.php')
         recovery = next((self.root / 'backups').glob('upgrade-*/manifest')).parent
-        self.assertEqual(os.readlink(recovery / 'custom/custom_apps/test/local.php'), 'custom.php')
+        self.assertEqual(os.readlink(recovery / 'application/custom_apps/test/local.php'), 'custom.php')
 
     def test_installed_build_metadata_runs_as_web_account(self):
         self.assertEqual(self.run_upgrade(answer='n').returncode, 0, self.output)
@@ -744,7 +761,7 @@ class UpgradeScenarios(UpgradeFixture):
         (self.root / 'nextcloud/local.txt').write_text('local content')
         self.assertEqual(self.run_upgrade(extra=self.preservation_list('# No extra paths\n\n')).returncode, 0, self.output)
         self.assertFalse((self.root / 'nextcloud/local.txt').exists())
-        old = next(self.root.glob('nextcloud.old.*'))
+        old = next(self.root.glob('backups/upgrade-*/application'))
         self.assertEqual((old / 'local.txt').read_text(), 'local content')
 
     def test_invalid_and_reserved_preservation_paths_fail_before_maintenance(self):
@@ -923,7 +940,7 @@ class UpgradeScenarios(UpgradeFixture):
                 self.assertNotIn(self.service_command + ' stop', (self.root / 'events').read_text())
 
     def test_pre_migration_failures_restore_original(self):
-        for mode in ('maintenance-on', 'cron-write', 'stop-nginx', 'stop-php8.4-fpm', 'background', 'backup', 'missing-footer', 'compress', 'config-backup', 'old-rename', 'new-rename', 'signal-backup'):
+        for mode in ('maintenance-on', 'cron-write', 'stop-nginx', 'stop-php8.4-fpm', 'background', 'backup', 'missing-footer', 'compress', 'application-rename', 'old-rename', 'new-rename', 'signal-backup'):
             with self.subTest(mode=mode):
                 self.assertNotEqual(self.run_upgrade(mode).returncode, 0, self.output)
                 self.assert_original()
@@ -935,7 +952,7 @@ class UpgradeScenarios(UpgradeFixture):
         self.assertNotEqual(self.run_upgrade('migration').returncode, 0, self.output)
         self.assert_blocked()
         self.assertEqual((self.root / 'nextcloud/occ').read_text(), 'new-code')
-        self.assertTrue(list(self.root.glob('nextcloud.old.*')))
+        self.assertTrue(list(self.root.glob('backups/upgrade-*/application/occ')))
         self.assertNotEqual(self.run_upgrade().returncode, 0, self.output)
         self.assertIn('Interrupted attempt', self.output)
 
@@ -976,7 +993,7 @@ class UpgradeScenarios(UpgradeFixture):
     def test_kill_between_renames_refuses_rerun_with_missing_installation(self):
         self.assertNotEqual(self.run_upgrade('kill-between-renames').returncode, 0, self.output)
         self.assertFalse((self.root / 'nextcloud').exists())
-        self.assertTrue(list(self.root.glob('nextcloud.old.*')))
+        self.assertTrue(list(self.root.glob('.nextcloud-stage.*/previous/occ')))
         self.assertTrue((self.root / 'backups/upgrade-active').exists())
         self.assertNotEqual(self.run_upgrade().returncode, 0, self.output)
         self.assertIn('Interrupted attempt', self.output)
@@ -984,7 +1001,7 @@ class UpgradeScenarios(UpgradeFixture):
     def test_rollback_rename_failure_is_not_reported_as_recovered(self):
         self.assertNotEqual(self.run_upgrade('rollback-rename').returncode, 0, self.output)
         self.assertFalse((self.root / 'nextcloud').exists())
-        self.assertTrue(list(self.root.glob('nextcloud.old.*')))
+        self.assertTrue(list(self.root.glob('.nextcloud-stage.*/previous/occ')))
         self.assert_blocked()
         self.assertIn('Automatic recovery incomplete', self.output)
 
@@ -1001,7 +1018,7 @@ class UpgradeScenarios(UpgradeFixture):
         (app / 'info.xml').write_text('<info><shipped>true</shipped></info>')
         self.assertEqual(self.run_upgrade().returncode, 0, self.output)
         self.assertFalse((self.root / 'nextcloud/apps/retired').exists())
-        self.assertTrue(next(self.root.glob('nextcloud.old.*')).joinpath('apps/retired').exists())
+        self.assertTrue(next(self.root.glob('backups/upgrade-*/application')).joinpath('apps/retired').exists())
 
     def test_wrong_release_or_php_requirement_refused(self):
         (self.root / 'release/nextcloud/version.php').write_text("<?php $OC_Version=[34,0,2,0]; $OC_Channel='stable';")
@@ -1081,13 +1098,14 @@ class UpgradeScenarios(UpgradeFixture):
 class ServiceScenarios(UpgradeFixture):
     # Each service adapter must satisfy this same contract.
     def test_success_preserves_config_apps_themes_schedule_and_recovery(self):
+        original = (self.root / 'nextcloud').stat()
         p = self.run_upgrade()
         self.assertEqual(p.returncode, 0, self.output)
         r = self.root
         self.assertEqual((r / 'cron').read_text(), self.original_cron)
         self.assertFalse(json.loads((r / 'status').read_text())['maintenance'])
         self.assertFalse((r / 'backups/upgrade-active').exists())
-        self.assertEqual(len(list(r.glob('nextcloud.old.*'))), 1)
+        self.assertFalse(list(r.glob('nextcloud.old.*')))
         self.assertTrue((r / 'nextcloud/config/extra.config.php').exists())
         self.assertTrue((r / 'nextcloud/apps/extra/custom.php').exists())
         self.assertTrue((r / 'nextcloud/custom_apps/test/custom.php').exists())
@@ -1103,6 +1121,13 @@ class ServiceScenarios(UpgradeFixture):
         fields = dict(line.split('=', 1) for line in (recovery / 'manifest').read_text().splitlines())
         self.assertFalse(Path(fields['workspace']).exists())
         self.assertFalse(Path(fields['staging']).exists())
+        application = recovery / 'application'
+        self.assertEqual(fields['old_application'], str(application))
+        self.assertTrue(os.path.samestat(original, application.stat()))
+        self.assertEqual((application / 'occ').read_text(), 'old-code')
+        self.assertEqual((application / 'config/config.php').read_text(), 'configuration')
+        for duplicate in ('custom', 'config', '.htaccess', '.user.ini'):
+            self.assertFalse((recovery / duplicate).exists())
         self.assertEqual(fields['service_manager'], self.service_manager)
         events = (r / 'events').read_text().splitlines()
         actions = [line for line in events if line.startswith(('monit start ', 'monit stop ', 'systemctl start ', 'systemctl stop '))]
@@ -1265,9 +1290,36 @@ class DataBackupTests(unittest.TestCase):
                     else:
                         self.assertNotIn('data copy', events)
                     if relative:
-                        old = next(f.root.glob('nextcloud.old.*'))
+                        old = recovery / 'application'
                         self.assertFalse((old / relative).exists())
                         self.assertFalse(any((f.root / 'nextcloud').rglob('.nextcloud-stage.*')))
+
+    def test_application_copy_to_separate_filesystem_is_verified_before_migration(self):
+        for mode in ('', 'application-copy', 'application-corrupt'):
+            with self.subTest(mode=mode):
+                f = self.fixture(relative='private/user files')
+                dest = f.root / 'alternate backups'
+                dest.mkdir(mode=0o700)
+                result = f.run_upgrade(mode, extra={'BACKUP_PATH': str(dest), 'SEPARATE_BACKUP_MOUNT': 'yes'})
+                recovery = next(dest.glob('upgrade-*/manifest')).parent
+                events = (f.root / 'events').read_text().splitlines()
+                self.assertIn('application copy', events, f.output)
+                if mode:
+                    self.assertNotEqual(result.returncode, 0, f.output)
+                    if mode == 'application-corrupt':
+                        self.assertIn('Verification found differences in application', f.output)
+                    self.assertTrue((recovery / 'application.partial').is_dir())
+                    self.assertNotIn('occ upgrade', events)
+                    self.assertFalse((recovery / 'application').exists())
+                    self.assertFalse((dest / 'upgrade-active').exists())
+                    self.assert_recovered(f)
+                else:
+                    self.assertEqual(result.returncode, 0, f.output)
+                    self.assertLess(events.index('application verify'), events.index('occ upgrade'))
+                    self.assertEqual((recovery / 'application/occ').read_text(), 'old-code')
+                    self.assertFalse((recovery / 'application/private/user files').exists())
+                    self.assertFalse(list(f.root.glob('.nextcloud-stage.*')))
+                    self.assert_data_untouched(f)
 
     def test_disabled_data_backup_needs_no_rsync_and_local_backups_are_allowed(self):
         f = self.fixture(relative='data'); (f.root / 'bin/rsync').unlink()
@@ -1287,7 +1339,7 @@ class DataBackupTests(unittest.TestCase):
                 self.assertFalse((recovery / 'data').exists())
 
     def test_internal_data_rename_failures_restore_data_and_code(self):
-        for mode in ('old-rename', 'new-rename', 'data-move', 'after-data-move', 'signal-after-data-move'):
+        for mode in ('old-rename', 'new-rename', 'data-move', 'after-data-move', 'signal-after-data-move', 'after-application-rename'):
             with self.subTest(mode=mode):
                 f = self.fixture(relative='data')
                 self.assertNotEqual(f.run_upgrade(mode).returncode, 0, f.output)
@@ -1327,6 +1379,10 @@ class DataBackupTests(unittest.TestCase):
         inside = f.data / 'backups'; inside.mkdir(); inside.chmod(0o700)
         self.assertNotEqual(f.run_upgrade(extra={'BACKUP_PATH': str(inside)}).returncode, 0, f.output)
         self.assertIn('outside the user-data directory', f.output)
+        nested = f.root / 'backups/live-data'
+        nested.mkdir()
+        self.assertNotEqual(f.run_upgrade(extra={'DATA_DIRECTORY': str(nested)}).returncode, 0, f.output)
+        self.assertIn('cannot contain it', f.output)
 
     def test_custom_file_preservation_cannot_copy_internal_data_or_its_parent(self):
         for path in ('private', 'private/user files', 'private/user files/sentinel'):
@@ -1345,12 +1401,14 @@ class DataBackupTests(unittest.TestCase):
                 archive = recovery / 'backup.tar'
                 with tarfile.open(archive) as saved:
                     names = saved.getnames()
-                    self.assertIn('config/config.php', names)
+                    self.assertIn('application/config/config.php', names)
                     self.assertIn('database.sql.gz', names)
-                    self.assertEqual(saved.extractfile('.htaccess').read(), b'custom Apache settings')
-                    self.assertEqual(saved.extractfile('.user.ini').read(), b'custom ini')
-                    self.assertIn('custom/apps/extra/custom.php', names)
-                    self.assertIn('custom/themes/custom/style.css', names)
+                    self.assertEqual(saved.extractfile('application/occ').read(), b'old-code')
+                    self.assertNotIn('application/data', names)
+                    self.assertEqual(saved.extractfile('application/.htaccess').read(), b'custom Apache settings')
+                    self.assertEqual(saved.extractfile('application/.user.ini').read(), b'custom ini')
+                    self.assertIn('application/apps/extra/custom.php', names)
+                    self.assertIn('application/themes/custom/style.css', names)
                     self.assertEqual('data/sentinel' in names, enabled == 'yes')
                     self.assertNotIn('backup.tar', names)
                     self.assertEqual(saved.extractfile('phase').read(), b'backups-ready\n')
@@ -1358,10 +1416,10 @@ class DataBackupTests(unittest.TestCase):
                 self.assertFalse((recovery / 'backup.tar.partial').exists())
                 restored = f.root / 'restore'; restored.mkdir()
                 subprocess.run([REAL_TOOLS['tar'], '--acls', '--xattrs', '--numeric-owner', '-xpf', str(archive), '-C', str(restored)], check=True, capture_output=True)
-                self.assertEqual((restored / 'config/config.php').read_text(), 'configuration')
-                self.assertEqual((restored / '.htaccess').read_text(), 'custom Apache settings')
-                self.assertEqual((restored / '.user.ini').read_text(), 'custom ini')
-                self.assertEqual((restored / 'custom/apps/extra/custom.php').read_text(), 'custom app')
+                self.assertEqual((restored / 'application/config/config.php').read_text(), 'configuration')
+                self.assertEqual((restored / 'application/.htaccess').read_text(), 'custom Apache settings')
+                self.assertEqual((restored / 'application/.user.ini').read_text(), 'custom ini')
+                self.assertEqual((restored / 'application/apps/extra/custom.php').read_text(), 'custom app')
                 if enabled == 'yes':
                     self.assertEqual((restored / 'data/sentinel').stat().st_mode & 0o777, 0o604)
                     self.assertEqual(os.readlink(restored / 'data/link'), '/does/not/exist')
@@ -1374,7 +1432,7 @@ class DataBackupTests(unittest.TestCase):
         self.assertEqual(f.run_upgrade(extra={'BACKUP_ARCHIVE': 'yes', 'EXTRA_APPS_PATHS': '[]'}).returncode, 0, f.output)
         recovery = next((f.root / 'backups').glob('upgrade-*'))
         with tarfile.open(recovery / 'backup.tar') as saved:
-            self.assertIn('config/config.php', saved.getnames())
+            self.assertIn('application/config/config.php', saved.getnames())
             self.assertNotIn('custom', saved.getnames())
             self.assertNotIn('data', saved.getnames())
 
@@ -1424,8 +1482,8 @@ class DataBackupTests(unittest.TestCase):
                 saved_archive = next(remote.glob('upgrade-*.tar'))
                 self.assertEqual(saved_archive.stat().st_mode & 0o777, 0o600)
                 with tarfile.open(saved_archive) as saved:
-                    self.assertEqual(saved.extractfile('.htaccess').read(), b'custom Apache settings')
-                    self.assertEqual(saved.extractfile('.user.ini').read(), b'custom ini')
+                    self.assertEqual(saved.extractfile('application/.htaccess').read(), b'custom Apache settings')
+                    self.assertEqual(saved.extractfile('application/.user.ini').read(), b'custom ini')
                     self.assertEqual(saved.extractfile('data/users/.hidden').read(), b'private content')
                     self.assertEqual(saved.extractfile('phase').read(), b'backups-ready\n')
                 events = (f.root / 'events').read_text()
