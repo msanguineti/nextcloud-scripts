@@ -10,7 +10,7 @@ mode=$1
 [[ ${GITHUB_EVENT_NAME:-} == push && ${GITHUB_REF:-} == refs/heads/main ]] || fail 'Release preparation requires a push to main.'
 [[ ${BEFORE_SHA:-} =~ ^[0-9a-f]{40}$ ]] || fail 'Missing or invalid pre-push commit.'
 [[ ${GH_REPO:-} =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || fail 'GH_REPO must identify the release repository.'
-[[ ${GITHUB_SHA:-} =~ ^[0-9a-f]{40}$ ]] || fail 'GITHUB_SHA must identify the tested commit.'
+[[ ${GITHUB_SHA:-} =~ ^[0-9a-f]{40}$ ]] || fail 'GITHUB_SHA must identify the pushed commit.'
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.."
 commit=$(git rev-parse --verify HEAD)
 [[ $commit == "$GITHUB_SHA" ]] || fail 'Checkout differs from the commit selected for this release.'
@@ -41,7 +41,7 @@ require_absent() {
         fail "Cannot check whether $label exists (HTTP ${status:-unknown}); no release was created."
     fi
 }
-# Repeat these checks in the write job, after tests. Only an explicit 404 is absence.
+# Repeat these checks in the write job to catch conflicts. Only an explicit 404 is absence.
 require_absent "repos/$GH_REPO/git/ref/tags/$tag" "Tag $tag"
 # List releases too: a manually prepared draft can exist before its tag does.
 if ! existing=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
