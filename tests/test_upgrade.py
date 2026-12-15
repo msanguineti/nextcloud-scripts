@@ -113,10 +113,10 @@ if name == 'sudo':
 elif name in ('php', 'php-cli-alt'):
     os.execv(os.environ['REAL_PHP'], [os.environ['REAL_PHP'], *args])
 elif name == 'curl':
-    event('curl')
     if mode == 'download': die(22)
     url = next(a for a in args if a.startswith('https:'))
     if 'updater_server' in url:
+        event('discover update')
         if mode == 'malformed-xml': print('<html>bad</html>'); die(0)
         if mode == 'empty-xml': die(0)
         if mode == 'no-update': print('<nextcloud/>'); die(0)
@@ -132,6 +132,7 @@ elif name == 'curl':
             if not original.is_file(): die(22)
             dest.write_bytes(original.read_bytes()); die(0)
         suffix = url.rsplit('/', 1)[1]
+        event('download ' + suffix)
         if suffix.endswith(('.sha256', '.sha512', '.md5')):
             archive = suffix.rsplit('.', 1)[0]
             alg = suffix.rsplit('.', 1)[1]
@@ -168,8 +169,7 @@ elif name == 'monit' or (name == 'systemctl' and args[0] in ('start', 'stop')):
             data = pathlib.Path(os.environ.get('DATA_DIRECTORY', str(root / 'storage')))
             data.rename(data.with_name('original-data')); data.mkdir()
     state = load('services')
-    expected = 'active' if action == 'start' else 'inactive'
-    state[svc] = expected
+    state[svc] = 'active' if action == 'start' else 'inactive'
     if name == 'monit' and os.environ.get('MONIT_DEPENDENCY') == 'yes':
         if action == 'stop' and svc == 'nginx':
             state['php8.4-fpm'] = 'inactive'; event('dependency stop php8.4-fpm')
@@ -178,8 +178,8 @@ elif name == 'monit' or (name == 'systemctl' and args[0] in ('start', 'stop')):
     if mode == 'stop-timeout' and action == 'stop': state[svc] = 'active'
     if mode == 'start-timeout' and action == 'start': state[svc] = 'inactive'
     if os.environ.get('SERVICE_DELAY') == 'yes':
-        state[svc] = 'activating' if action == 'start' else 'deactivating'
-        save('pending-' + svc, [expected, 1])
+        # Require a second status query before the service reaches its target.
+        state[svc] = ['activating' if action == 'start' else 'deactivating', state[svc]]
     save('services', state)
 elif name == 'systemctl':
     assert args[0] == 'show'
@@ -187,14 +187,15 @@ elif name == 'systemctl':
         print('not-found' if mode == 'missing-unit' or args[1] not in load('services') else 'loaded')
     else:
         svc = args[1]
-        pending = root / ('pending-' + svc)
-        if pending.exists():
-            target, remaining = load('pending-' + svc)
-            if remaining == 0:
-                state = load('services'); state[svc] = target; save('services', state)
-                pending.unlink()
-            else: save('pending-' + svc, [target, remaining - 1])
-        print(load('services')[svc])
+        state = load('services')
+        if isinstance(state[svc], list):
+            response = state[svc].pop(0)
+            if not state[svc]:
+                state[svc] = response
+            save('services', state)
+            print(response)
+        else:
+            print(state[svc])
 elif name == 'crontab':
     assert args[:2] == ['-u', os.environ.get('WEB_USER', 'www-data')]
     if args[2] == '-l':
@@ -219,6 +220,7 @@ elif name in ('mariadb', 'mysql', 'psql'):
         if expected: assert expected in text, text
     print(1000)
 elif name in ('mariadb-dump', 'mysqldump', 'pg_dump'):
+    event('backup with ' + name)
     event('dump')
     assert load('status')['maintenance']
     assert all(state == 'inactive' for state in load('services').values())
@@ -314,6 +316,9 @@ elif name == 'rsync':
         if mode == 'signal-data-copy': os.kill(int(os.environ['UPGRADE_PID']), signal.SIGTERM); time.sleep(.2); die(143)
     os.execv(os.environ['REAL_RSYNC'], [os.environ['REAL_RSYNC'], *args])
 elif name == 'sleep':
+    # Record service waits immediately. Progress timers still need real sleep.
+    if args != ['1']:
+        os.execv(os.environ['REAL_SLEEP'], [os.environ['REAL_SLEEP'], *args])
     event('sleep ' + ' '.join(args))
     if args == [os.environ['WAIT_AFTER_MAINTENANCE']]:
         assert load('status')['maintenance']
@@ -321,7 +326,6 @@ elif name == 'sleep':
         assert all(state == 'active' for state in load('services').values())
         if mode == 'signal-settling':
             os.kill(int(os.environ['UPGRADE_PID']), signal.SIGINT); time.sleep(.2); die(130)
-    os.execv(os.environ['REAL_SLEEP'], [os.environ['REAL_SLEEP'], *args])
 elif name == 'ssh':
     assert args[:3] == ['-T', '-o', 'BatchMode=yes'], args
     assert 'StrictHostKeyChecking=yes' in args
@@ -514,9 +518,7 @@ class UpgradeScenarios(UpgradeFixture):
                 (nested / 'link').symlink_to('.hidden')
                 self.assertEqual(f.run_upgrade(extra={'DOWNLOAD_FORMAT': archive_format}).returncode, 0, f.output)
                 for name, content in new.items():
-                    self.assertEqual((f.root / 'nextcloud' / name).read_text(), content)
-                self.assertEqual(hashlib.sha512((f.root / 'nextcloud/.user.ini').read_bytes()).hexdigest(),
-                                 '5cf34c20dbe0ddb9940eaeee08c1d9ac3a5f6cde8deac9dfb6ba5a1a2e40fda496f15f46e9d23250257bc6baa9a34f65113788afd335655beb4edb593ccd39d0')
+                    self.assertEqual((f.root / 'nextcloud' / name).read_bytes(), content.encode())
                 self.assertEqual((f.root / 'nextcloud/config/config.php').read_text(), 'configuration')
                 self.assertEqual((f.root / 'nextcloud/config/extra.config.php').read_text(), 'extra config')
                 self.assertEqual((nested / '.hidden').read_text(), 'local configuration')
@@ -604,6 +606,7 @@ class UpgradeScenarios(UpgradeFixture):
 
     def test_zip_success(self):
         self.assertEqual(self.run_upgrade(extra={'DOWNLOAD_FORMAT': 'zip'}).returncode, 0, self.output)
+        self.assertIn('download nextcloud-34.0.1.zip', (self.root / 'events').read_text().splitlines())
 
     def test_shipped_internal_file_links_work_in_tar_and_zip(self):
         for archive_format in ('tar.bz2', 'zip'):
@@ -828,10 +831,15 @@ class UpgradeScenarios(UpgradeFixture):
                 finally: fixture.doCleanups()
 
     def test_explicit_same_major_target(self):
-        self.assertEqual(self.run_upgrade(args=('34.0.1',)).returncode, 0, self.output)
+        self.assertEqual(self.run_upgrade(args=('34.0.1',), answer='n').returncode, 0, self.output)
+        events = (self.root / 'events').read_text().splitlines()
+        self.assertNotIn('discover update', events)
+        self.assertIn('download nextcloud-34.0.1.tar.bz2', events)
 
     def test_sha512(self):
-        self.assertEqual(self.run_upgrade(extra={'CHECKSUM_TYPE': 'sha512'}).returncode, 0, self.output)
+        self.assertEqual(self.run_upgrade(extra={'CHECKSUM_TYPE': 'sha512'}, answer='n').returncode, 0, self.output)
+        self.assertIn('download nextcloud-34.0.1.tar.bz2.sha512', (self.root / 'events').read_text().splitlines())
+        self.assertIn('Downloaded archive checksum verified.', self.output)
 
     def test_port_and_socket_credentials(self):
         for host, option in [('localhost:3307', 'port=3307'), ('localhost:/var/run/mysql.sock', 'socket="/var/run/mysql.sock"')]:
@@ -905,6 +913,7 @@ class UpgradeScenarios(UpgradeFixture):
 
     def test_postgresql_success(self):
         self.assertEqual(self.run_upgrade(extra={'DB_TYPE': 'pgsql'}).returncode, 0, self.output)
+        self.assertIn('backup with pg_dump', (self.root / 'events').read_text().splitlines())
 
     def test_preflight_failures_leave_production_unchanged(self):
         for mode in ('download', 'checksum', 'malformed-xml', 'manual-only', 'skip-major', 'extract', 'space', 'inodes', 'db-connect', 'cron-unreadable', 'mount'):
@@ -1125,25 +1134,28 @@ class ServiceScenarios(UpgradeFixture):
         self.assertEqual((self.root / 'cron').read_text(), self.original_cron)
         self.assertFalse((self.root / 'backups/upgrade-active').exists())
 
-    def settling_sleep(self):
+    def mock_service_waits(self):
         (self.root / 'bin/sleep').unlink()
         (self.root / 'bin/sleep').symlink_to(self.root / 'bin/mock')
-        return {'WAIT_AFTER_MAINTENANCE': '1'}
 
     def test_maintenance_grace_precedes_service_shutdown_and_backups(self):
-        self.assertEqual(self.run_upgrade(extra=self.settling_sleep()).returncode, 0, self.output)
+        self.mock_service_waits()
+        self.assertEqual(self.run_upgrade(extra={'WAIT_AFTER_MAINTENANCE': '1'}).returncode, 0, self.output)
         events = (self.root / 'events').read_text().splitlines()
         self.assertLess(events.index('occ maintenance:mode'), events.index('sleep 1'))
         self.assertLess(events.index('sleep 1'), events.index(self.service_command + ' stop nginx'))
         self.assertLess(events.index(self.service_command + ' stop php8.4-fpm'), events.index('dump'))
 
     def test_interrupt_during_maintenance_grace_restores_original(self):
-        self.assertNotEqual(self.run_upgrade('signal-settling', extra=self.settling_sleep()).returncode, 0, self.output)
+        self.mock_service_waits()
+        self.assertNotEqual(self.run_upgrade('signal-settling', extra={'WAIT_AFTER_MAINTENANCE': '1'}).returncode, 0, self.output)
         self.assert_original()
         self.assertNotIn('dump', (self.root / 'events').read_text().splitlines())
 
     def test_service_state_polling_waits_for_completion(self):
+        self.mock_service_waits()
         self.assertEqual(self.run_upgrade(extra={'SERVICE_DELAY': 'yes', 'WAIT_AFTER_SERVER_START': '1'}).returncode, 0, self.output)
+        self.assertIn('sleep 1', (self.root / 'events').read_text().splitlines())
         self.assertEqual(json.loads((self.root / 'services').read_text()), {'nginx': 'active', 'php8.4-fpm': 'active'})
 
 

@@ -391,11 +391,18 @@ sequential tests.
 records recovery state; `on_exit` handles failures and interruption. Database
 migration marks the boundary for manual recovery.
 
-CI checks PRs and pushes to `main`. To release, update `SCRIPT_VERSION` in a PR
-and merge it. Run **Actions → Prepare release → Run workflow** on **main**.
-Review the draft's archive, checksum and release notes, then **Publish**. An
-existing tag or release for that version causes an error. Immutable releases
-are supported.
+CI checks PRs and pushes to `main`. To prepare a release, change `SCRIPT_VERSION`
+to an unused version in a PR and update the version examples in this README.
+Merge the PR into `main`. Once checks pass, CI tags the tested commit and
+creates a draft release with the archive, SHA256 checksum and release notes.
+PR checks, manual CI runs and pushes that leave the version unchanged skip
+release preparation.
+
+Open **Releases**, review the draft's downloads and notes, then click
+**Publish release**. Creating a release yourself bypasses packaging.
+Existing tags and releases are never overwritten. If preparation fails,
+inspect the original CI run and any partially created tag or draft before
+retrying that run. Immutable releases are supported.
 
 Protect `main` with required PRs and passing `Checks`, and restrict the `release`
 environment to `main`. If `v*` tag creation is restricted to automation, install

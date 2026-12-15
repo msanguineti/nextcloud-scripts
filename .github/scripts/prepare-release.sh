@@ -1,5 +1,5 @@
 #!/bin/bash
-# Manual main-only release preparation. Never writes commits or publishes releases.
+# Prepare drafts for version changes on main. Never publish releases.
 set -euo pipefail
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 if [[ $# != 1 || ( $1 != check && $1 != create ) ]]; then
@@ -7,16 +7,26 @@ if [[ $# != 1 || ( $1 != check && $1 != create ) ]]; then
     exit 2
 fi
 mode=$1
-[[ ${GITHUB_EVENT_NAME:-} == workflow_dispatch && ${GITHUB_REF:-} == refs/heads/main ]] || fail 'Run Prepare release manually from main.'
+[[ ${GITHUB_EVENT_NAME:-} == push && ${GITHUB_REF:-} == refs/heads/main ]] || fail 'Release preparation requires a push to main.'
+[[ ${BEFORE_SHA:-} =~ ^[0-9a-f]{40}$ ]] || fail 'Missing or invalid pre-push commit.'
 [[ ${GH_REPO:-} =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || fail 'GH_REPO must identify the release repository.'
 [[ ${GITHUB_SHA:-} =~ ^[0-9a-f]{40}$ ]] || fail 'GITHUB_SHA must identify the tested commit.'
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.."
 commit=$(git rev-parse --verify HEAD)
 [[ $commit == "$GITHUB_SHA" ]] || fail 'Checkout differs from the commit selected for this release.'
 git diff --quiet HEAD -- nextcloud-upgrade.sh README.md LICENSE.md .github || fail 'Release files differ from the selected commit.'
-version=$(sed -n "s/^readonly SCRIPT_VERSION='\([^']*\)'$/\1/p" nextcloud-upgrade.sh)
+script_version() {
+    git show "$1:nextcloud-upgrade.sh" | sed -n "s/^readonly SCRIPT_VERSION='\([^']*\)'$/\1/p"
+}
+version=$(script_version "$commit")
 tag="v$version"
 [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]] || fail 'Invalid SCRIPT_VERSION.'
+previous=$(script_version "$BEFORE_SHA") || fail 'Cannot read the pre-push script.'
+[[ -n $previous ]] || fail 'Cannot determine the previous SCRIPT_VERSION.'
+if [[ $previous == "$version" ]]; then
+    printf 'SCRIPT_VERSION unchanged at %s. Skipping release preparation.\n' "$version"
+    exit 0
+fi
 
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT

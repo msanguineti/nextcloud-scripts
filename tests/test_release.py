@@ -66,14 +66,15 @@ class ReleaseTests(unittest.TestCase):
                     self.assertNotEqual(result.returncode, 0)
                     self.assertFalse(output.exists())
 
-    def draft_fixture(self, directory, version=VERSION):
+    def draft_fixture(self, directory, version=VERSION, previous="0.0.0"):
         root = Path(directory)
         scripts = root / '.github/scripts'
         scripts.mkdir(parents=True)
         for name in ('nextcloud-upgrade.sh', 'README.md', 'LICENSE.md'):
             shutil.copyfile(ROOT / name, root / name)
         script = root / 'nextcloud-upgrade.sh'
-        script.write_text(script.read_text().replace(f"SCRIPT_VERSION='{VERSION}'", f"SCRIPT_VERSION='{version}'"))
+        source = script.read_text()
+        script.write_text(source.replace(f"SCRIPT_VERSION='{VERSION}'", f"SCRIPT_VERSION='{previous}'"))
         for name in ('package-release.sh', 'prepare-release.sh'):
             shutil.copyfile(PACKAGER.parent / name, scripts / name)
         binary = root / 'bin'; binary.mkdir()
@@ -108,12 +109,17 @@ else: raise AssertionError(args)
         gh.chmod(0o755)
         subprocess.run(['git', '-c', 'init.defaultBranch=main', 'init', '--quiet', str(root)], check=True)
         subprocess.run(['git', '-C', str(root), 'add', 'nextcloud-upgrade.sh', 'README.md', 'LICENSE.md', '.github'], check=True)
-        subprocess.run(['git', '-C', str(root), '-c', 'user.name=Release test', '-c', 'user.email=release@example.invalid',
-                        '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', 'commit', '--quiet', '-m', 'Release fixture'], check=True)
-        commit = subprocess.check_output(['git', '-C', str(root), 'rev-parse', 'HEAD'], text=True).strip()
+        def commit_fixture():
+            subprocess.run(['git', '-C', str(root), '-c', 'user.name=Release test', '-c', 'user.email=release@example.invalid',
+                            '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', 'commit', '-am', 'Release fixture', '--quiet'], check=True)
+            return subprocess.check_output(['git', '-C', str(root), 'rev-parse', 'HEAD'], text=True).strip()
+
+        before = commit_fixture()
+        script.write_text(source.replace(f"SCRIPT_VERSION='{VERSION}'", f"SCRIPT_VERSION='{version}'") + '\n# Other change\n')
+        commit = commit_fixture()
         env = dict(os.environ, PATH=str(binary) + os.pathsep + os.environ['PATH'], GH_CALL=str(root / 'gh-call.json'),
                    GH_REPO='example/nextcloud', GH_EXPECTED_TAG='v' + version,
-                   GITHUB_EVENT_NAME='workflow_dispatch', GITHUB_REF='refs/heads/main', GITHUB_SHA=commit,
+                   BEFORE_SHA=before, GITHUB_EVENT_NAME='push', GITHUB_REF='refs/heads/main', GITHUB_SHA=commit,
                    GITHUB_OUTPUT=str(root / 'job-output'))
         return root, scripts / 'prepare-release.sh', env
 
@@ -153,8 +159,19 @@ else: raise AssertionError(args)
             self.assertNotEqual(result.returncode, 0)
             self.assertFalse((root / 'gh-call.json').exists())
 
-    def test_release_requires_manual_main_and_matching_clean_commit(self):
-        cases = ({'GITHUB_EVENT_NAME': 'push'}, {'GITHUB_REF': 'refs/heads/feature'},
+    def test_unchanged_version_skips_release_even_when_script_changes(self):
+        with tempfile.TemporaryDirectory(prefix='nc-no-release-') as directory:
+            root, helper, env = self.draft_fixture(directory, previous=VERSION)
+            for mode in ('check', 'create'):
+                result = subprocess.run(['/bin/bash', str(helper), mode], env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse((root / 'job-output').exists())
+            self.assertFalse((root / 'dist').exists())
+            self.assertEqual(self.gh_calls(root), [])
+
+    def test_release_requires_main_push_and_matching_clean_commit(self):
+        cases = ({'GITHUB_EVENT_NAME': 'workflow_dispatch'}, {'GITHUB_EVENT_NAME': 'pull_request'},
+                 {'BEFORE_SHA': '0' * 40}, {'BEFORE_SHA': ''}, {'GITHUB_REF': 'refs/heads/feature'},
                  {'GITHUB_REF': 'refs/tags/' + TAG}, {'GITHUB_SHA': '0' * 40}, {'GITHUB_SHA': ''})
         for extra in cases:
             with self.subTest(extra=extra), tempfile.TemporaryDirectory(prefix='nc-release-guard-') as directory:
